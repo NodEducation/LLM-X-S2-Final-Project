@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend · lint + type + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.11
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy type check
+        run: uv run mypy
+
+      - name: Pytest
+        run: uv run pytest --cov=deepflow_analyst --cov-report=term-missing
+
+  docker-build:
+    name: Docker · build image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: deepflow-analyst:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  evaluation:
+    name: Evaluation · execution-accuracy gate
+    runs-on: ubuntu-latest
+    needs: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: deepflow
+          POSTGRES_PASSWORD: deepflow
+          POSTGRES_DB: deepflow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U deepflow -d deepflow"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.11
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Fetch Chinook seed
+        run: bash scripts/fetch-chinook.sh
+
+      - name: Load Chinook into Postgres
+        env:
+          PGPASSWORD: deepflow
+        run: |
+          psql -h localhost -U deepflow -d deepflow \
+               -v ON_ERROR_STOP=1 \
+               -f data/seed/01-chinook.sql > /tmp/chinook.log 2>&1 \
+               || { tail -n 40 /tmp/chinook.log; exit 1; }
+          echo "loaded $(psql -h localhost -U deepflow -d deepflow -tAc \
+               "SELECT COUNT(*) FROM artist") artists into CI postgres"
+
+      - name: Run evaluation gate
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          DATABASE_URL: postgresql+psycopg://deepflow:deepflow@localhost:5432/deepflow
+          # Z (stability sampling) + X (few-shot RAG) 组合：
+          # Z: Writer 采样 3 次 → 各自 Reviewer+Execute → 结果集多数投票（消 noise）
+          # X: Writer system prompt 注入 top-3 BM25 检索的 (question, sql) 示例（抬 ceiling）
+          # 本地 X+Z: 14/20 = 70%（Hard 2/5 = 40%）；CI 观察 13/20 = 65%（Hard 0/5）。
+          # RAG 的 +10pp 只在本地稳定、CI 上游路由吃掉，所以阈值按 CI 观察值 - 5pp
+          # buffer 来定：0.60 是诚实的下限。X 的价值写在 README，不押在阈值上。
+          SAMPLE_SIZE: "3"
+          RAG_ENABLED: "true"
+          EVAL_THRESHOLD: "0.60"
+        run: |
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "::warning title=Evaluation skipped::OPENROUTER_API_KEY secret not configured. Set it in repo settings to enable the accuracy gate."
+            {
+              echo "# Evaluation skipped"
+              echo
+              echo "The \`OPENROUTER_API_KEY\` repository secret is not set, so this job"
+              echo "short-circuited without calling the LLM or scoring the golden dataset."
+              echo
+              echo "## How to enable"
+              echo
+              echo '```bash'
+              echo 'gh secret set OPENROUTER_API_KEY -R LLM-X-Factorer/deepflow-analyst'
+              echo '# paste your key when prompted'
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          uv run deepflow-eval
+
+      - name: Upload evaluation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-report
+          path: evaluation_report.md
+          if-no-files-found: ignore
