@@ -2,7 +2,7 @@
 
 > **企业数据分析智能体** — LLM+X 第二期（DeepFlow）结业项目参考实现
 >
-> 用自然语言提问，多 Agent 协作生成 SQL、在沙箱中执行、产出带图表的分析报告。
+> 用自然语言提问，多 Agent 协作生成 SQL、对接数据库执行、产出中文解读 + 结果表格。
 > 面向非技术的业务分析师 / 产品经理 / 运营 / 市场。
 
 🚦 **当前版本：`v0.5`** · Execution Accuracy 本地 14/20 = **70%**（baseline 12/20 = 60%）
@@ -96,7 +96,7 @@ deepflow-analyst/
 │   └── agent/
 │       ├── pipeline.py               # 4 SQL 角色 + Z 采样投票 + X RAG 注入
 │       └── graph.py                  # LangGraph StateGraph + intent triage + HITL interrupt
-├── tests/                            # 58 项单测（pipeline / graph / retrieval / router / evaluation / api）
+├── tests/                            # 52 项单测（pipeline / graph / retrieval / router / evaluation / api）
 │   └── golden/                       # 黄金数据集（20 条 NL→SQL ground truth）
 ├── web/                              # React 19 + Vite 6 + MUI 6
 ├── data/seed/                        # Chinook SQL（git 忽略，脚本下载 + patch）
